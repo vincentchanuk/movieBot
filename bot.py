@@ -163,7 +163,7 @@ def get_movie_details(movie_id: int):
 def get_last_watched_movie_id():
     conn = sqlite3.connect("movies.db")
     cursor = conn.cursor()
-    cursor.execute("SELECT id FROM movies WHERE watched = 1 ORDER BY watched_at DESC, id DESC LIMIT 1")
+    cursor.execute("SELECT id FROM movies WHERE watched = 1 ORDER BY message_id DESC LIMIT 1")
     row = cursor.fetchone()
     conn.close()
     return row[0] if row else None
@@ -215,7 +215,7 @@ async def toggle_watched_and_swap(channel: discord.TextChannel, target_id: int):
     m_id, target_msg_id, is_watched = target[0], target[1], bool(target[2])
 
     if not is_watched:
-        cursor.execute("SELECT id FROM movies WHERE watched = 1 ORDER BY watched_at DESC, id DESC LIMIT 1")
+        cursor.execute("SELECT id FROM movies WHERE watched = 1 ORDER BY message_id DESC LIMIT 1")
         old_last_watched = cursor.fetchone()
 
         cursor.execute("SELECT id, message_id FROM movies WHERE watched = 0 AND message_id IS NOT NULL ORDER BY message_id ASC")
@@ -548,19 +548,21 @@ async def on_message(message: discord.Message):
                 await refresh_movie_message(message.channel, target_id)
             return
 
-        # --- TMDB URL OR TITLE PROCESSING ---
-        tmdb_info = None
-        url_match = re.search(r"themoviedb\.org/movie/(\d+)", content)
-        
-        if url_match:
-            tmdb_id = int(url_match.group(1))
-            tmdb_info = await asyncio.to_thread(fetch_tmdb_by_id, tmdb_id)
-        else:
-            tmdb_info = await asyncio.to_thread(search_tmdb_by_query, content)
+    # --- TMDB URL OR TITLE PROCESSING ---
+    # Looked up without the lock, so a slow TMDb does not hold up votes
+    tmdb_info = None
+    url_match = re.search(r"themoviedb\.org/movie/(\d+)", content)
 
-        if not tmdb_info:
-            return
+    if url_match:
+        tmdb_id = int(url_match.group(1))
+        tmdb_info = await asyncio.to_thread(fetch_tmdb_by_id, tmdb_id)
+    else:
+        tmdb_info = await asyncio.to_thread(search_tmdb_by_query, content)
 
+    if not tmdb_info:
+        return
+
+    async with channel_lock:
         conn = sqlite3.connect("movies.db")
         cursor = conn.cursor()
         cursor.execute("SELECT id, watched FROM movies WHERE tmdb_id = ?", (tmdb_info["tmdb_id"],))
