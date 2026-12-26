@@ -1,0 +1,6 @@
+.env
+.git
+.agents
+.gemini
+venv
+movies.db*

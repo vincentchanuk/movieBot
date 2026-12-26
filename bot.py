@@ -96,7 +96,7 @@ def fetch_tmdb_by_id(tmdb_id: int):
     url = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
     params = {"api_key": TMDB_API_KEY}
     try:
-        res = requests.get(url, params=params)
+        res = requests.get(url, params=params, timeout=10)
         if res.status_code == 200:
             data = res.json()
             year = data.get("release_date", "")[:4]
@@ -110,7 +110,7 @@ def search_tmdb_by_query(query: str):
     url = "https://api.themoviedb.org/3/search/movie"
     params = {"api_key": TMDB_API_KEY, "query": query, "include_adult": "false"}
     try:
-        res = requests.get(url, params=params)
+        res = requests.get(url, params=params, timeout=10)
         if res.status_code == 200:
             results = res.json().get("results", [])
             if results:
@@ -167,6 +167,20 @@ def get_last_watched_movie_id():
     row = cursor.fetchone()
     conn.close()
     return row[0] if row else None
+
+def get_highest_movie_id() -> int:
+    """Highest ID ever given out, including deleted movies."""
+    conn = sqlite3.connect("movies.db")
+    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'movies'").fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+def delete_movie(movie_id: int):
+    conn = sqlite3.connect("movies.db")
+    conn.execute("DELETE FROM interested WHERE movie_id = ?", (movie_id,))
+    conn.execute("DELETE FROM movies WHERE id = ?", (movie_id,))
+    conn.commit()
+    conn.close()
 
 async def refresh_movie_message(channel: discord.TextChannel, movie_id: int):
     details = get_movie_details(movie_id)
@@ -234,34 +248,19 @@ async def toggle_watched_and_swap(channel: discord.TextChannel, target_id: int):
             await refresh_movie_message(channel, first_unwatched_id)
 
     else:
-        cursor.execute("SELECT id, message_id FROM movies WHERE watched = 1 ORDER BY watched_at DESC, id DESC LIMIT 1")
-        last_watched = cursor.fetchone()
+        # Movies watched after this one each move up a message, and this one takes the last watched message
+        cursor.execute("SELECT id, message_id FROM movies WHERE watched = 1 AND message_id >= ? ORDER BY message_id ASC", (target_msg_id,))
+        rows = cursor.fetchall()
+        movie_ids = [row[0] for row in rows[1:] + rows[:1]]
+        for movie_id, (_, msg_id) in zip(movie_ids, rows):
+            cursor.execute("UPDATE movies SET message_id = ? WHERE id = ?", (msg_id, movie_id))
+        cursor.execute("UPDATE movies SET watched = 0, watched_at = NULL WHERE id = ?", (m_id,))
+        conn.commit()
+        conn.close()
 
-        if not last_watched:
-            conn.close()
-            return
-
-        last_watched_id, last_watched_msg_id = last_watched[0], last_watched[1]
-
-        if m_id == last_watched_id:
-            cursor.execute("UPDATE movies SET watched = 0, watched_at = NULL WHERE id = ?", (m_id,))
-            conn.commit()
-            cursor.execute("SELECT id FROM movies WHERE watched = 1 ORDER BY watched_at DESC, id DESC LIMIT 1")
-            new_last = cursor.fetchone()
-            conn.close()
-
-            await refresh_movie_message(channel, m_id)
-            if new_last:
-                await refresh_movie_message(channel, new_last[0])
-        else:
-            cursor.execute("UPDATE movies SET message_id = ? WHERE id = ?", (last_watched_msg_id, m_id))
-            cursor.execute("UPDATE movies SET message_id = ? WHERE id = ?", (target_msg_id, last_watched_id))
-            cursor.execute("UPDATE movies SET watched = 0, watched_at = NULL WHERE id = ?", (m_id,))
-            conn.commit()
-            conn.close()
-
-            await refresh_movie_message(channel, m_id)
-            await refresh_movie_message(channel, last_watched_id)
+        for movie_id in movie_ids:
+            await refresh_movie_message(channel, movie_id)
+        await refresh_movie_message(channel, get_last_watched_movie_id())
 
 def toggle_interest(movie_id: int, user_id: int):
     conn = sqlite3.connect("movies.db")
@@ -376,9 +375,17 @@ async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
 
     conn = sqlite3.connect("movies.db")
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM movies WHERE message_id = ?", (payload.message_id,))
-    conn.commit()
+    cursor.execute("SELECT id, watched FROM movies WHERE message_id = ?", (payload.message_id,))
+    deleted_movies = cursor.fetchall()
     conn.close()
+
+    for m_id, _ in deleted_movies:
+        delete_movie(m_id)
+    if any(watched for _, watched in deleted_movies):
+        # The "Watched" divider goes with the last watched movie, so put it back
+        async with channel_lock:
+            channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
+            await refresh_movie_message(channel, get_last_watched_movie_id())
 
 @bot.event
 async def on_message(message: discord.Message):
@@ -463,6 +470,7 @@ async def on_message(message: discord.Message):
                     
                     cursor.execute("SELECT id, message_id FROM movies WHERE recommender_id = ?", (target_user_id,))
                     suggested_movies = cursor.fetchall()
+                    conn.close()
                     
                     for m_id, msg_id in suggested_movies:
                         if msg_id:
@@ -471,9 +479,10 @@ async def on_message(message: discord.Message):
                                 await msg.delete()
                             except discord.NotFound:
                                 pass
-                        cursor.execute("DELETE FROM interested WHERE movie_id = ?", (m_id,))
-                        cursor.execute("DELETE FROM movies WHERE id = ?", (m_id,))
+                        delete_movie(m_id)
                     
+                    conn = sqlite3.connect("movies.db")
+                    cursor = conn.cursor()
                     cursor.execute("SELECT movie_id FROM interested WHERE user_id = ?", (target_user_id,))
                     movies_to_update = [row[0] for row in cursor.fetchall()]
                     
@@ -483,6 +492,7 @@ async def on_message(message: discord.Message):
 
                     for m_id in movies_to_update:
                         await refresh_movie_message(message.channel, m_id)
+                    await refresh_movie_message(message.channel, get_last_watched_movie_id())
 
                 except (IndexError, ValueError):
                     pass
@@ -506,12 +516,9 @@ async def on_message(message: discord.Message):
                             await msg.delete()
                         except discord.NotFound:
                             pass
-                    conn = sqlite3.connect("movies.db")
-                    cursor = conn.cursor()
-                    cursor.execute("DELETE FROM movies WHERE id = ?", (m_id,))
-                    cursor.execute("DELETE FROM interested WHERE movie_id = ?", (m_id,))
-                    conn.commit()
-                    conn.close()
+                    delete_movie(m_id)
+                    if details and details["watched"]:
+                        await refresh_movie_message(message.channel, get_last_watched_movie_id())
                 except (IndexError, ValueError):
                     pass
                 return
@@ -532,7 +539,8 @@ async def on_message(message: discord.Message):
                 return
 
         # --- INDEX SELECTION ---
-        if content.isdigit():
+        # Numbers above the highest ID are titles, like "1917"
+        if content.isdigit() and int(content) <= get_highest_movie_id():
             target_id = int(content)
             details = get_movie_details(target_id)
             if details and not details["watched"]:
@@ -546,9 +554,9 @@ async def on_message(message: discord.Message):
         
         if url_match:
             tmdb_id = int(url_match.group(1))
-            tmdb_info = fetch_tmdb_by_id(tmdb_id)
+            tmdb_info = await asyncio.to_thread(fetch_tmdb_by_id, tmdb_id)
         else:
-            tmdb_info = search_tmdb_by_query(content)
+            tmdb_info = await asyncio.to_thread(search_tmdb_by_query, content)
 
         if not tmdb_info:
             return
@@ -563,7 +571,7 @@ async def on_message(message: discord.Message):
             conn.close()
             if not watched:
                 toggle_interest(m_id, user_id)
-                await refresh_movie_message(channel, m_id)
+                await refresh_movie_message(message.channel, m_id)
             return
 
         cursor.execute("SELECT COUNT(*) FROM movies WHERE recommender_id = ? AND watched = 0", (user_id,))
