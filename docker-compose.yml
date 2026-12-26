@@ -8,5 +8,6 @@ services:
       - 1.0.0.1
     volumes:
       - ./movies.db:/app/movies.db
+      - ./.env:/app/.env:ro
     environment:
       - TZ=Europe/London
