@@ -3,11 +3,22 @@ services:
     build: .
     container_name: movie_bot
     restart: unless-stopped
+    user: "1001:1001" # owner of data/ and .env on the VPS
+    working_dir: /data # the bot opens movies.db from here
+    command: ["python", "/app/bot.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
     dns:
       - 1.1.1.1
       - 1.0.0.1
     volumes:
-      - ./movies.db:/app/movies.db
+      # The whole folder, because SQLite writes a journal next to the database.
+      # ../movies.db is a link to it, for discord-llm.
+      - ./data:/data
       - ./.env:/app/.env:ro
     environment:
       - TZ=Europe/London
